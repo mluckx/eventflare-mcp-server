@@ -39,13 +39,18 @@ export function cacheKey(fn: string, params: Record<string, any>): string {
   return `${fn}:${sorted}`;
 }
 
-// Clean up expired entries every 10 minutes
-setInterval(() => {
+// Clean up expired entries every 10 minutes. unref so tests and short scripts can exit.
+const cacheSweep = setInterval(() => {
   const now = Date.now();
   for (const [key, entry] of store) {
     if (entry.expiresAt < now) store.delete(key);
   }
 }, 10 * 60 * 1000);
+cacheSweep.unref?.();
+
+export function clearCache(): void {
+  store.clear();
+}
 
 export function getCacheStats(): { entries: number } {
   return { entries: store.size };

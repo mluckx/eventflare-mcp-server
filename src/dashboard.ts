@@ -58,12 +58,9 @@ export function getDashboardHtml(version: string = "2.0.0"): string {
 <p class="refresh-note">Auto-refreshes every 30 seconds</p>
 
 <script>
-const key = new URLSearchParams(window.location.search).get('key');
-const apiUrl = '/api/analytics' + (key ? '?key=' + encodeURIComponent(key) : '');
-
 async function load() {
   try {
-    const res = await fetch(apiUrl);
+    const res = await fetch('/api/analytics', { credentials: 'same-origin' });
     if (!res.ok) throw new Error('API error ' + res.status);
     const d = await res.json();
     render(d);
