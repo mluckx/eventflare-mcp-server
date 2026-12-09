@@ -28,7 +28,7 @@ const sessionVenueIds = new Map<string, Set<number>>();
 const SESSION_TTL_MS = 60 * 60 * 1000; // 1 hour
 const sessionLastSeen = new Map<string, number>();
 
-setInterval(() => {
+const sessionSweep = setInterval(() => {
   const cutoff = Date.now() - SESSION_TTL_MS;
   for (const [sid, ts] of sessionLastSeen) {
     if (ts < cutoff) {
@@ -37,6 +37,7 @@ setInterval(() => {
     }
   }
 }, 5 * 60 * 1000);
+sessionSweep.unref?.();
 
 export interface QueryLog {
   timestamp: string;

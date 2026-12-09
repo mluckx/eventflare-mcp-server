@@ -3,6 +3,7 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm install
 COPY tsconfig.json ./
+COPY server.json ./
 COPY src/ ./src/
 RUN npx tsc
 ENV TRANSPORT=http

@@ -11,13 +11,14 @@ interface RateWindow {
 
 const windows = new Map<string, RateWindow>();
 
-// Clean up expired entries every 5 minutes
-setInterval(() => {
+// Clean up expired entries every 5 minutes. unref so tests and short scripts can exit.
+const rateSweep = setInterval(() => {
   const now = Date.now();
   for (const [key, window] of windows) {
     if (window.resetAt < now) windows.delete(key);
   }
 }, 5 * 60 * 1000);
+rateSweep.unref?.();
 
 export function checkRateLimit(
   ip: string,

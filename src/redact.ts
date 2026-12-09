@@ -88,7 +88,8 @@ export function redactCity(c: CityInfo): CityInfo {
 }
 
 export function redactArticle(a: ExpertArticle): ExpertArticle {
-  return a; // Editorial content is public — no PII expected.
+  if (a.author && a.author.includes("@")) return { ...a, author: null };
+  return a;
 }
 
 export function redactExpert(e: LocalExpert): LocalExpert {

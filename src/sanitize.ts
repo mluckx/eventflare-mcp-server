@@ -2,10 +2,7 @@
  * Input sanitization for MCP tool parameters.
  * Validates and cleans every input before it reaches the API.
  *
- * v2 additions:
- *   - sanitizeCategory: stricter list of allowed venue category slugs
- *   - sanitizeContinent: continent filter for list_cities
- *   - sanitizeArticleSlug: looser than sanitizeSlug for article slugs (which can contain digits/hyphens)
+ * Category slugs are not allowlisted here. The CMS list is loaded at call time.
  */
 
 const MAX_STRING_LENGTH = 100;
@@ -13,22 +10,12 @@ const MAX_STRING_LENGTH = 100;
 // Slug = lowercase letters, digits, hyphens. Must start/end with alphanum.
 const SLUG_REGEX = /^[a-z0-9][a-z0-9-]*[a-z0-9]$|^[a-z0-9]$/;
 
-const ALLOWED_CATEGORIES = new Set([
-  "conference-venues",
-  "meeting-rooms",
-  "workshop-spaces",
-  "event-spaces",
-  "outdoor-venues",
-  "private-dining-venues",
-  "rooftop-venues",
-  "unique-venues",
-]);
-
 const ALLOWED_CONTINENTS = new Set([
   "europe",
   "asia",
   "middle-east",
   "americas",
+  "oceania",
   "all",
 ]);
 
@@ -76,14 +63,25 @@ export function sanitizeDate(value: string | undefined): string | undefined {
   return value;
 }
 
-export function sanitizeContinent(value: string | undefined): "europe" | "asia" | "middle-east" | "americas" | "all" {
+export function sanitizeContinent(
+  value: string | undefined
+): "europe" | "asia" | "middle-east" | "americas" | "oceania" | "all" {
   if (!value) return "all";
   const cleaned = value.trim().toLowerCase();
-  return ALLOWED_CONTINENTS.has(cleaned) ? (cleaned as any) : "all";
+  return ALLOWED_CONTINENTS.has(cleaned)
+    ? (cleaned as "europe" | "asia" | "middle-east" | "americas" | "oceania" | "all")
+    : "all";
 }
 
+/**
+ * Category slugs come from the CMS. This only normalises the shape;
+ * callers check the slug against the live category list.
+ */
 export function sanitizeCategory(value: string | undefined): string | undefined {
-  if (!value) return undefined;
-  const cleaned = value.trim().toLowerCase();
-  return ALLOWED_CATEGORIES.has(cleaned) ? cleaned : undefined;
+  if (!value || typeof value !== "string") return undefined;
+  const cleaned = value.trim().toLowerCase().slice(0, MAX_STRING_LENGTH);
+  if (!cleaned) return undefined;
+  if (SLUG_REGEX.test(cleaned)) return cleaned;
+  const fixed = cleaned.replace(/[^a-z0-9-]/g, "").replace(/-+/g, "-").replace(/^-|-$/g, "");
+  return fixed.length ? fixed : undefined;
 }

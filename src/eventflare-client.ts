@@ -1,38 +1,31 @@
 /**
- * Eventflare API client (production).
+ * Eventflare CMS client.
  *
- * Replaces the v1 strapi-client.ts. Key differences:
- *   - Targets production: content.eventflare.io/api (was: dev-content.eventflare.io)
- *   - Requires JWT bearer auth via EVENTFLARE_API_TOKEN
- *   - Uses explicit fields[]= allowlists (never populate=*) so PII never leaves the API
- *   - Uses dedicated /fetch-* and /primary-landing-page/{loc} endpoints where they help
- *   - All requests are GET only; no writes
+ * Strapi v5 on content.eventflare.io returns flat documents (no attributes
+ * wrapper) and answers anonymous reads of the public fields. A bearer token
+ * is optional: it is sent only when EVENTFLARE_API_TOKEN is set. A 401 from
+ * that token is remembered and later calls use anonymous public read, because
+ * an invalid token makes Strapi reject the request even when anonymous works.
+ *
+ * Field allowlists stay on every /spaces call. Contact fields such as
+ * venueEmail and jobPhone are rejected by the public role (400) and are
+ * never requested.
  */
 
 import { cacheGet, cacheSet, cacheKey } from "./cache.js";
 import { redactVenue, redactCity, redactArticle, redactExpert } from "./redact.js";
+import { plainText } from "./plain-text.js";
 
-const EVENTFLARE_API_URL =
-  process.env.EVENTFLARE_API_URL || "https://content.eventflare.io/api";
-const EVENTFLARE_API_TOKEN = process.env.EVENTFLARE_API_TOKEN || "";
-const EVENTFLARE_URL = process.env.EVENTFLARE_URL || "https://eventflare.io";
-
-if (!EVENTFLARE_API_TOKEN) {
-  // Don't crash the process — stdio mode tests etc. should still load.
-  // Tools will return a clear error to the LLM if the token is missing at call time.
-  console.error(
-    "[eventflare-client] WARNING: EVENTFLARE_API_TOKEN is not set. API calls will fail with 401."
-  );
-}
-
-// ---------- Field allowlists (defense in depth) ----------
-//
-// Even though we redact responses afterwards, requesting only safe fields on
-// the upstream call means PII never enters our process memory in the first place.
+const REQUEST_TIMEOUT_MS = 10_000;
+const CACHE_TTL_MS = 5 * 60 * 1000;
+const PAGE_SIZE = 100;
+const MAX_PAGES = 20;
 
 const SPACE_FIELDS = [
   "title",
   "slug",
+  "content",
+  "updatedAt",
   "jobPriceHalfday",
   "jobPriceDay",
   "jobCurrency",
@@ -49,20 +42,14 @@ const SPACE_FIELDS = [
   "highestSetupCapacity",
   "priceCalculatedPerHour",
   "mainFeatures",
-  "nearbyLandmarks",
-  "venueName",
-  "spaceName",
   "isTopChoice",
   "isFeatured",
   "popularity",
   "venueFlag",
   "timezone",
   "parkingDescription",
-  // INTENTIONALLY EXCLUDED PII:
-  //   jobPhone, venueEmail, commission, spaceNotes,
-  //   spaceOwner, assignedTo, agreementSigned, agreementDocument,
-  //   collabAgreement, claimed, trackedSubmitted, wp_id,
-  //   publishedEmailSent, calendarName, icsCalendarUrl
+  "venueName",
+  "spaceName",
 ];
 
 const REGION_FIELDS = [
@@ -73,10 +60,7 @@ const REGION_FIELDS = [
   "currencyType",
   "geoLatitude",
   "geoLongitude",
-  "isEurope",
   "displayOnHome",
-  "displayInHeader",
-  "description",
 ];
 
 const EMPLOYEE_FIELDS = [
@@ -86,24 +70,68 @@ const EMPLOYEE_FIELDS = [
   "role",
   "shortDescription",
   "heroDescription",
-  // hubspotSchedulerLink is the intended public CTA — include it
   "hubspotSchedulerLink",
-  // INTENTIONALLY EXCLUDED PII: employeeEmail, employeeAddress
 ];
 
-// EXPERT_ADVICE_FIELDS removed in v2.0.1 — the custom /fetch-expert-advice/{loc}
-// endpoint doesn't accept fields[]= params; it returns its own pre-shaped payload.
+let tokenRejected = false;
+let loggedTokenRejection = false;
+
+export function resetUpstreamAuthForTests(): void {
+  tokenRejected = false;
+  loggedTokenRejection = false;
+}
+
+function apiBase(): string {
+  return (process.env.EVENTFLARE_API_URL || "https://content.eventflare.io/api").replace(/\/$/, "");
+}
+
+function siteBase(): string {
+  return (process.env.EVENTFLARE_URL || "https://eventflare.io").replace(/\/$/, "");
+}
+
+function apiToken(): string {
+  return (process.env.EVENTFLARE_API_TOKEN || "").trim();
+}
+
+export function cmsHost(): string {
+  try {
+    return new URL(apiBase()).host;
+  } catch {
+    return "content.eventflare.io";
+  }
+}
+
+export function upstreamAuth(): {
+  tokenConfigured: boolean;
+  tokenRejected: boolean;
+  auth: "anonymous" | "bearer";
+} {
+  const tokenConfigured = apiToken().length > 0;
+  return {
+    tokenConfigured,
+    tokenRejected,
+    auth: tokenConfigured && !tokenRejected ? "bearer" : "anonymous",
+  };
+}
+
+if (!apiToken()) {
+  console.error(
+    "[eventflare-client] EVENTFLARE_API_TOKEN is not set. Using anonymous public read."
+  );
+}
 
 // ---------- Types ----------
 
 export interface VenueSummary {
   id: number;
+  documentId: string | null;
   name: string;
   slug: string;
   city: string;
   citySlug: string;
   country: string;
   category: string[];
+  categorySlugs: string[];
   capacity: { min: number; max: number };
   setupTypes: Record<string, number>;
   pricePerHour: number | null;
@@ -124,9 +152,8 @@ export interface VenueSummary {
   imageUrl: string | null;
   url: string;
   quoteUrl: string;
-  // Optional details (only populated on getVenueDetail)
+  updatedAt: string | null;
   address?: string | null;
-  // LLM-friendly one-liner the assistant can quote in its answer
   quotableSummary?: string;
 }
 
@@ -138,6 +165,7 @@ export interface CityInfo {
   currency: string;
   lat: number;
   lng: number;
+  featuredOnHomepage: boolean;
   url: string;
 }
 
@@ -149,6 +177,8 @@ export interface ExpertArticle {
   shortDescription: string;
   url: string;
   publishedAt: string | null;
+  author: string | null;
+  categories: { name: string; slug: string }[];
 }
 
 export interface LocalExpert {
@@ -159,16 +189,57 @@ export interface LocalExpert {
   city: string;
 }
 
+export interface VenueCategory {
+  name: string;
+  slug: string;
+}
+
+export interface PriceBand {
+  min: number | null;
+  avg: number | null;
+  max: number | null;
+  venuesWithPrice: number;
+  venuesMatched: number;
+  venuesInCity: number;
+}
+
+export interface PricingGuide {
+  city: string;
+  citySlug: string;
+  cityVenueCount: number;
+  matchedVenueCount: number;
+  currency: string;
+  asOf: string;
+  pricePerHour: PriceBand;
+  pricePerDay: PriceBand;
+  byCategory: {
+    category: string;
+    slug: string;
+    avgPerHour: number;
+    venuesWithPrice: number;
+  }[];
+  coverageNote: string;
+  complete: boolean;
+}
+
 // ---------- Core fetch ----------
 
-const REQUEST_TIMEOUT_MS = 10_000;
-const CACHE_TTL_MS = 5 * 60 * 1000;
+function noteTokenRejected(): void {
+  tokenRejected = true;
+  if (!loggedTokenRejection) {
+    loggedTokenRejection = true;
+    console.error(
+      "[eventflare-client] EVENTFLARE_API_TOKEN was rejected (401). Further requests use anonymous public read."
+    );
+  }
+}
 
 async function apiGet<T = any>(
   path: string,
-  params: Record<string, string | string[]> = {}
+  params: Record<string, string | string[]> = {},
+  attempt = 0
 ): Promise<T> {
-  const url = new URL(`${EVENTFLARE_API_URL}${path}`);
+  const url = new URL(`${apiBase()}${path}`);
   for (const [k, v] of Object.entries(params)) {
     if (Array.isArray(v)) {
       v.forEach((vv) => url.searchParams.append(k, vv));
@@ -181,33 +252,40 @@ async function apiGet<T = any>(
   const cached = cacheGet<T>(ck);
   if (cached) return cached;
 
+  const headers: Record<string, string> = { Accept: "application/json" };
+  const token = apiToken();
+  const sendAuth = token.length > 0 && !tokenRejected;
+  if (sendAuth) headers.Authorization = `Bearer ${token}`;
+
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
   try {
     const res = await fetch(url.toString(), {
       method: "GET",
-      headers: {
-        Authorization: `Bearer ${EVENTFLARE_API_TOKEN}`,
-        Accept: "application/json",
-      },
+      headers,
       signal: controller.signal,
     });
 
+    if (res.status === 401 && sendAuth && attempt === 0) {
+      noteTokenRejected();
+      return apiGet<T>(path, params, 1);
+    }
+
     if (!res.ok) {
-      // Don't echo internal API errors to the LLM client. Map to a stable
-      // generic message; log details to stderr for ops only.
-      console.error(
-        `[eventflare-client] ${res.status} ${res.statusText} on ${path}`
-      );
+      let detail = "";
+      try {
+        detail = (await res.text()).slice(0, 240);
+      } catch {
+        detail = "";
+      }
+      console.error(`[eventflare-client] ${res.status} on ${path} ${detail}`);
       if (res.status === 401 || res.status === 403) {
         throw new Error(
-          "Eventflare API authentication failed. Check EVENTFLARE_API_TOKEN."
+          "Eventflare API authentication failed. Public read is unavailable for this request."
         );
       }
-      if (res.status === 404) {
-        throw new Error("Resource not found.");
-      }
+      if (res.status === 404) throw new Error("Resource not found.");
       throw new Error("Eventflare API temporarily unavailable.");
     }
 
@@ -219,113 +297,246 @@ async function apiGet<T = any>(
   }
 }
 
-// ---------- Field mapping helpers ----------
+export async function checkCms(): Promise<{
+  ok: boolean;
+  host: string;
+  auth: "anonymous" | "bearer";
+  tokenConfigured: boolean;
+  tokenRejected: boolean;
+}> {
+  try {
+    await apiGet("/regions", {
+      "pagination[pageSize]": "1",
+      "fields[0]": "name",
+    });
+    const auth = upstreamAuth();
+    return { ok: true, host: cmsHost(), ...auth };
+  } catch {
+    const auth = upstreamAuth();
+    return { ok: false, host: cmsHost(), ...auth };
+  }
+}
+
+// ---------- Shape helpers (v5 flat, v4 attributes still accepted) ----------
+
+function unwrap(item: any): any {
+  if (!item || typeof item !== "object") return {};
+  if (item.attributes && typeof item.attributes === "object") {
+    return { id: item.id, documentId: item.documentId, ...item.attributes };
+  }
+  return item;
+}
+
+function entries(value: any): any[] {
+  if (!value) return [];
+  if (Array.isArray(value)) return value.map(unwrap);
+  if (Array.isArray(value.data)) return value.data.map(unwrap);
+  return [];
+}
+
+function imageUrl(img: any): string | null {
+  const media = unwrap(img?.data || img);
+  if (!media || typeof media !== "object" || Array.isArray(media)) return null;
+  const formats = media.formats;
+  return formats?.large?.url || formats?.medium?.url || media.url || null;
+}
+
+function assignFields(params: Record<string, string>, fields: string[]): void {
+  fields.forEach((field, index) => {
+    params[`fields[${index}]`] = field;
+  });
+}
+
+function positiveNumber(value: unknown): number | null {
+  const n = typeof value === "number" ? value : typeof value === "string" ? Number(value.replace(/,/g, "").trim()) : NaN;
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return n;
+}
+
+function roundMoney(n: number): number {
+  return Math.round(n);
+}
+
+function average(values: number[]): number | null {
+  if (!values.length) return null;
+  return roundMoney(values.reduce((sum, value) => sum + value, 0) / values.length);
+}
+
+function band(values: number[], venuesMatched: number, venuesInCity: number): PriceBand {
+  if (!values.length) {
+    return {
+      min: null,
+      avg: null,
+      max: null,
+      venuesWithPrice: 0,
+      venuesMatched,
+      venuesInCity,
+    };
+  }
+  return {
+    min: roundMoney(Math.min(...values)),
+    avg: average(values),
+    max: roundMoney(Math.max(...values)),
+    venuesWithPrice: values.length,
+    venuesMatched,
+    venuesInCity,
+  };
+}
+
+function mostCommon(values: string[], fallback: string): string {
+  const counts = new Map<string, number>();
+  for (const value of values) {
+    if (!value) continue;
+    counts.set(value, (counts.get(value) || 0) + 1);
+  }
+  let best = fallback;
+  let seen = 0;
+  for (const [value, count] of counts) {
+    if (count > seen) {
+      best = value;
+      seen = count;
+    }
+  }
+  return best;
+}
+
+function cityLabel(slug: string): string {
+  return slug
+    .split("-")
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
+function venueWord(count: number): string {
+  return `${count} ${count === 1 ? "venue" : "venues"}`;
+}
+
+function coverageSentence(opts: {
+  city: string;
+  hourly: number;
+  daily: number;
+  matched: number;
+  inCity: number;
+  filtered: boolean;
+  complete: boolean;
+  fetched: number;
+}): string {
+  const place = opts.city;
+  const matchedClause = opts.filtered
+    ? `${venueWord(opts.matched)} matching these filters, out of ${venueWord(opts.inCity)} in ${place}`
+    : `${venueWord(opts.inCity)} in ${place}`;
+  const lines = [
+    `The hourly range is based on ${venueWord(opts.hourly)} with a public hourly price, out of ${matchedClause}.`,
+    `The day range is based on ${venueWord(opts.daily)} with a public day price, out of ${matchedClause}.`,
+    "Venues without a public price are quoted on request.",
+  ];
+  if (!opts.complete) {
+    lines.push(
+      `Price figures use the ${opts.fetched} venues fetched out of ${opts.matched} matches.`
+    );
+  }
+  return lines.join(" ");
+}
+
+function spacePopulate(params: Record<string, string>, withImage: boolean): void {
+  params["populate[regions][fields][0]"] = "name";
+  params["populate[regions][fields][1]"] = "url";
+  params["populate[regions][fields][2]"] = "country";
+  params["populate[categories][fields][0]"] = "name";
+  params["populate[categories][fields][1]"] = "slug";
+  params["populate[labels][fields][0]"] = "name";
+  params["populate[amenities][fields][0]"] = "name";
+  params["populate[activities][fields][0]"] = "title";
+  params["populate[activities][fields][1]"] = "slug";
+  if (withImage) params["populate[featuredImg][fields][0]"] = "url";
+}
 
 function mapVenueRaw(item: any): VenueSummary {
-  const a = item.attributes || item;
-  const venueId = item.id || 0;
-
-  const region = a.regions?.data?.[0]?.attributes || {};
+  const a = unwrap(item);
+  const region = entries(a.regions)[0] || {};
   const citySlug = region.url || "";
   const cityName = region.name || "";
   const country = region.country || "";
 
-  const categories = (a.categories?.data || [])
-    .map((c: any) => c.attributes?.name)
-    .filter(Boolean);
-  const labels = (a.labels?.data || [])
-    .map((l: any) => l.attributes?.name)
-    .filter(Boolean);
-  const amenities = (a.amenities?.data || [])
-    .map((am: any) => am.attributes?.name)
-    .filter(Boolean);
-  const activities = (a.activities?.data || [])
-    .map((ac: any) => ac.attributes?.title)
-    .filter(Boolean);
+  const categoryEntries = entries(a.categories);
+  const categories = categoryEntries.map((c) => c.name).filter(Boolean);
+  const categorySlugs = categoryEntries.map((c) => c.slug).filter(Boolean);
+  const labels = entries(a.labels).map((l) => l.name).filter(Boolean);
+  const amenities = entries(a.amenities).map((am) => am.name).filter(Boolean);
+  const activities = entries(a.activities).map((ac) => ac.title).filter(Boolean);
 
   const setupTypes: Record<string, number> = {};
-  if (a.jobSetupBoardroom) setupTypes.boardroom = a.jobSetupBoardroom;
-  if (a.jobSetupTheatre) setupTypes.theatre = a.jobSetupTheatre;
-  if (a.jobSetupClassroom) setupTypes.classroom = a.jobSetupClassroom;
-  if (a.jobSetupUshape) setupTypes.ushape = a.jobSetupUshape;
-  if (a.jobSetupDining) setupTypes.dining = a.jobSetupDining;
-  if (a.jobSetupStanding) setupTypes.standing = a.jobSetupStanding;
-  if (a.jobSetupWorkshop) setupTypes.workshop = a.jobSetupWorkshop;
-  if (a.jobSetupReception) setupTypes.reception = a.jobSetupReception;
-  if (a.jobSetupSquare) setupTypes.square = a.jobSetupSquare;
+  const setups: [string, unknown][] = [
+    ["boardroom", a.jobSetupBoardroom],
+    ["theatre", a.jobSetupTheatre],
+    ["classroom", a.jobSetupClassroom],
+    ["ushape", a.jobSetupUshape],
+    ["dining", a.jobSetupDining],
+    ["standing", a.jobSetupStanding],
+    ["workshop", a.jobSetupWorkshop],
+    ["reception", a.jobSetupReception],
+    ["square", a.jobSetupSquare],
+  ];
+  for (const [name, value] of setups) {
+    const n = positiveNumber(value);
+    if (n) setupTypes[name] = n;
+  }
 
-  const imgData = a.featuredImg?.data?.attributes;
-  const imageUrl = imgData?.formats?.large?.url || imgData?.url || null;
-
-  // Strip exact street address by default — keep neighborhood only.
-  const geo = a.geoAddressData || {};
-  const neighborhood = geo.geolocationNeighborhood || null;
-
-  const seo = a.seo || {};
-  const description = (seo.metaDescription || a.shortDescription || "").slice(0, 500);
-
+  const lo = positiveNumber(a.lowestSetupCapacity) || 0;
+  const hi = positiveNumber(a.highestSetupCapacity) || 0;
+  const hourly = positiveNumber(a.priceCalculatedPerHour);
+  const currency = a.jobCurrency || "€";
+  const name = a.title || a.spaceName || a.venueName || "";
+  const slug = a.slug || "";
+  const venueUrl = `${siteBase()}/spaces/${citySlug}/${slug}`;
+  const ppl = lo && hi ? `${lo}–${hi} guests` : hi ? `up to ${hi} guests` : "";
+  const price = hourly ? `from ${currency}${roundMoney(hourly)}/hr` : "";
+  const description = plainText(a.content, 500);
   const features = a.mainFeatures
     ? String(a.mainFeatures)
         .split(",")
-        .map((f) => f.trim())
+        .map((feature) => plainText(feature, 80))
         .filter(Boolean)
     : [];
 
-  const venueUrl = `${EVENTFLARE_URL}/spaces/${citySlug}/${a.slug}`;
-  const name = a.title || a.spaceName || a.venueName || "";
-
-  const lo = a.lowestSetupCapacity || 0;
-  const hi = a.highestSetupCapacity || 0;
-  const ppl = lo && hi ? `${lo}–${hi} guests` : hi ? `up to ${hi} guests` : "";
-  const price =
-    a.priceCalculatedPerHour && a.jobCurrency
-      ? `from ${a.jobCurrency}${Math.round(a.priceCalculatedPerHour)}/hr`
-      : "";
-
-  const quotableSummary = [
-    name,
-    cityName,
-    ppl,
-    price,
-    venueUrl,
-  ]
-    .filter(Boolean)
-    .join(" — ");
-
   return {
-    id: venueId,
+    id: Number(item.id || a.id) || 0,
+    documentId: a.documentId || item.documentId || null,
     name,
-    slug: a.slug || "",
+    slug,
     city: cityName,
     citySlug,
     country,
     category: categories,
+    categorySlugs,
     capacity: { min: lo, max: hi },
     setupTypes,
-    pricePerHour: a.priceCalculatedPerHour || null,
-    pricePerDay: a.jobPriceDay || null,
-    priceHalfDay: a.jobPriceHalfday || null,
-    currency: a.jobCurrency || "€",
+    pricePerHour: hourly,
+    pricePerDay: a.jobPriceDay ? String(a.jobPriceDay) : null,
+    priceHalfDay: a.jobPriceHalfday ? String(a.jobPriceHalfday) : null,
+    currency,
     features,
     labels,
     amenities,
     activities,
-    neighborhood,
-    rating: null, // rating lives on geoAddressData which we strip; fetch via detail if needed
+    neighborhood: null,
+    rating: null,
     ratingsCount: null,
-    popularity: a.popularity || null,
+    popularity: positiveNumber(a.popularity),
     isTopChoice: !!a.isTopChoice,
     isFeatured: !!a.isFeatured,
     description,
-    imageUrl,
+    imageUrl: imageUrl(a.featuredImg),
     url: venueUrl,
     quoteUrl: `${venueUrl}#inquiry`,
-    quotableSummary,
+    updatedAt: a.updatedAt || null,
+    quotableSummary: [name, cityName, ppl, price, venueUrl].filter(Boolean).join(" — "),
   };
 }
 
 function mapCityRaw(item: any): CityInfo {
-  const a = item.attributes || item;
+  const a = unwrap(item);
   return {
     name: a.name,
     slug: a.url,
@@ -334,18 +545,70 @@ function mapCityRaw(item: any): CityInfo {
     currency: a.currencyType || "",
     lat: parseFloat(a.geoLatitude) || 0,
     lng: parseFloat(a.geoLongitude) || 0,
-    url: `${EVENTFLARE_URL}/venues/${a.url}`,
+    featuredOnHomepage: !!a.displayOnHome,
+    url: `${siteBase()}/venues/${a.url}`,
   };
+}
+
+async function fetchAllSpaces(
+  params: Record<string, string>
+): Promise<{ items: any[]; total: number; complete: boolean }> {
+  const first = await apiGet<any>("/spaces", {
+    ...params,
+    "pagination[page]": "1",
+    "pagination[pageSize]": String(PAGE_SIZE),
+  });
+  const items = [...(first.data || [])];
+  const total = first.meta?.pagination?.total ?? items.length;
+  const pageCount = first.meta?.pagination?.pageCount ?? 1;
+  const lastPage = Math.min(pageCount, MAX_PAGES);
+  const queue: number[] = [];
+  for (let page = 2; page <= lastPage; page++) queue.push(page);
+
+  async function worker(): Promise<void> {
+    while (queue.length) {
+      const page = queue.shift();
+      if (page === undefined) return;
+      const data = await apiGet<any>("/spaces", {
+        ...params,
+        "pagination[page]": String(page),
+        "pagination[pageSize]": String(PAGE_SIZE),
+      });
+      for (const row of data.data || []) items.push(row);
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(4, queue.length) }, () => worker());
+  await Promise.all(workers);
+  return { items, total, complete: pageCount <= MAX_PAGES && items.length >= total };
+}
+
+async function countSpaces(citySlug: string): Promise<number> {
+  const params: Record<string, string> = {
+    "filters[regions][url][$eq]": citySlug,
+    "pagination[pageSize]": "1",
+    "fields[0]": "title",
+  };
+  const data = await apiGet<any>("/spaces", params);
+  return data.meta?.pagination?.total ?? 0;
 }
 
 // ---------- Public API ----------
 
-/**
- * Search venues with filters.
- * Uses /spaces with filters + populate restricted to relations we display.
- * Switches to dedicated /fetch-lp-spaces or /fetch-activity-spaces when category
- * or activity is specified — those endpoints return pre-joined data faster.
- */
+export async function listVenueCategories(): Promise<VenueCategory[]> {
+  const data = await apiGet<any>("/getCategories");
+  const items = Array.isArray(data) ? data : Array.isArray(data?.data) ? data.data : [];
+  const categories: VenueCategory[] = [];
+  for (const item of items) {
+    const slug = typeof item?.slug === "string" ? item.slug : "";
+    const name = typeof item?.name === "string" ? item.name : slug;
+    if (!slug) continue;
+    categories.push({ name, slug });
+  }
+  categories.sort((a, b) => a.name.localeCompare(b.name));
+  return categories;
+}
+
 export async function searchVenues(opts: {
   city: string;
   capacityMin?: number;
@@ -356,357 +619,291 @@ export async function searchVenues(opts: {
 }): Promise<{ venues: VenueSummary[]; total: number; cityUrl: string }> {
   const limit = Math.min(opts.limit || 10, 25);
   const citySlug = opts.city.toLowerCase();
-
-  // We always go through /spaces here for predictable shape. When we've
-  // empirically validated /fetch-lp-spaces and /fetch-activity-spaces in
-  // staging, we can switch the smart-routing on.
-  const params: Record<string, string | string[]> = {
-    "pagination[limit]": String(limit),
+  const params: Record<string, string> = {
+    "pagination[page]": "1",
+    "pagination[pageSize]": String(limit),
     sort: "popularity:desc",
-    // Populate only relations we need to map (categories/labels/amenities/regions/activities/featuredImg).
-    // We avoid populate=* to prevent pulling spaceOwner/spaceNotes/agreementDocument etc.
-    "populate[regions][fields][0]": "name",
-    "populate[regions][fields][1]": "url",
-    "populate[regions][fields][2]": "country",
-    "populate[categories][fields][0]": "name",
-    "populate[categories][fields][1]": "slug",
-    "populate[labels][fields][0]": "name",
-    "populate[amenities][fields][0]": "name",
-    "populate[activities][fields][0]": "title",
-    "populate[activities][fields][1]": "slug",
-    "populate[featuredImg]": "true",
   };
-
-  // Field allowlist on the Space itself
-  SPACE_FIELDS.forEach((f, i) => {
-    params[`fields[${i}]`] = f;
-  });
-
+  assignFields(params, SPACE_FIELDS);
+  spacePopulate(params, true);
   params["filters[regions][url][$eq]"] = citySlug;
-  if (opts.capacityMin) {
-    params["filters[highestSetupCapacity][$gte]"] = String(opts.capacityMin);
-  }
-  if (opts.capacityMax) {
-    params["filters[lowestSetupCapacity][$lte]"] = String(opts.capacityMax);
-  }
-  if (opts.category) {
-    params["filters[categories][slug][$eq]"] = opts.category;
-  }
-  if (opts.eventType) {
-    params["filters[activities][slug][$containsi]"] = opts.eventType;
-  }
+  if (opts.capacityMin) params["filters[highestSetupCapacity][$gte]"] = String(opts.capacityMin);
+  if (opts.capacityMax) params["filters[lowestSetupCapacity][$lte]"] = String(opts.capacityMax);
+  if (opts.category) params["filters[categories][slug][$eq]"] = opts.category;
+  if (opts.eventType) params["filters[activities][slug][$containsi]"] = opts.eventType;
 
   const data = await apiGet<any>("/spaces", params);
   const venues = (data.data || []).map(mapVenueRaw).map(redactVenue);
-  const total = data.meta?.pagination?.total || venues.length;
-
+  const total = data.meta?.pagination?.total ?? venues.length;
   return {
     venues,
     total,
-    cityUrl: `${EVENTFLARE_URL}/venues/${citySlug}`,
+    cityUrl: `${siteBase()}/venues/${citySlug}`,
   };
 }
 
-/**
- * Get details for a single venue by slug + city.
- */
-export async function getVenueBySlug(
-  citySlug: string,
-  venueSlug: string
-): Promise<VenueSummary | null> {
-  const params: Record<string, string | string[]> = {
-    "pagination[limit]": "1",
+export async function getVenueBySlug(citySlug: string, venueSlug: string): Promise<VenueSummary | null> {
+  const params: Record<string, string> = {
+    "pagination[pageSize]": "1",
     "filters[slug][$eq]": venueSlug,
     "filters[regions][url][$eq]": citySlug.toLowerCase(),
-    "populate[regions][fields][0]": "name",
-    "populate[regions][fields][1]": "url",
-    "populate[regions][fields][2]": "country",
-    "populate[categories][fields][0]": "name",
-    "populate[categories][fields][1]": "slug",
-    "populate[labels][fields][0]": "name",
-    "populate[amenities][fields][0]": "name",
-    "populate[activities][fields][0]": "title",
-    "populate[featuredImg]": "true",
   };
-  SPACE_FIELDS.forEach((f, i) => {
-    params[`fields[${i}]`] = f;
-  });
-
+  assignFields(params, SPACE_FIELDS);
+  spacePopulate(params, true);
   const data = await apiGet<any>("/spaces", params);
   if (!data.data?.length) return null;
   return redactVenue(mapVenueRaw(data.data[0]));
 }
 
-/**
- * List all cities (regions). Optionally filter by continent group.
- */
 export async function listCities(
-  region?: "europe" | "asia" | "middle-east" | "americas" | "all"
+  region?: "europe" | "asia" | "middle-east" | "americas" | "oceania" | "all"
 ): Promise<CityInfo[]> {
   const params: Record<string, string> = {
-    "pagination[limit]": "100",
+    "pagination[pageSize]": "100",
     sort: "name:asc",
   };
-  REGION_FIELDS.forEach((f, i) => {
-    params[`fields[${i}]`] = f;
-  });
-
+  assignFields(params, REGION_FIELDS);
   if (region && region !== "all") {
-    // continent values in API: "Europe", "Asia", "Middle East", "America"
     const map: Record<string, string> = {
       europe: "Europe",
       asia: "Asia",
       "middle-east": "Middle East",
       americas: "America",
+      oceania: "Oceania",
     };
     params["filters[continent][$eqi]"] = map[region] || "";
   }
-
   const data = await apiGet<any>("/regions", params);
   return (data.data || []).map(mapCityRaw).map(redactCity);
 }
 
-/**
- * Get info about a specific city + venue counts + price range.
- */
 export async function getCityInfo(citySlug: string): Promise<{
   city: CityInfo | null;
   venueCount: number;
   categories: { name: string; slug: string; count: number }[];
-  priceRange: { min: number; max: number; currency: string };
-}> {
-  const cityParams: Record<string, string> = {
-    "filters[url][$eq]": citySlug.toLowerCase(),
-    "pagination[limit]": "1",
+  priceRange: {
+    min: number | null;
+    max: number | null;
+    currency: string;
+    venuesWithPrice: number;
+    venuesInCity: number;
   };
-  REGION_FIELDS.forEach((f, i) => {
-    cityParams[`fields[${i}]`] = f;
-  });
-
+  priceCoverageNote: string;
+  categoriesComplete: boolean;
+}> {
+  const slug = citySlug.toLowerCase();
+  const cityParams: Record<string, string> = {
+    "filters[url][$eq]": slug,
+    "pagination[pageSize]": "1",
+  };
+  assignFields(cityParams, REGION_FIELDS);
   const cityData = await apiGet<any>("/regions", cityParams);
-  const city = cityData.data?.[0]
-    ? redactCity(mapCityRaw(cityData.data[0]))
-    : null;
+  const city = cityData.data?.[0] ? redactCity(mapCityRaw(cityData.data[0])) : null;
 
-  // Pull a sample to compute aggregates. Cap at 100 venues per city for the MVP.
   const venueParams: Record<string, string> = {
-    "filters[regions][url][$eq]": citySlug.toLowerCase(),
+    "filters[regions][url][$eq]": slug,
     "populate[categories][fields][0]": "name",
     "populate[categories][fields][1]": "slug",
-    "pagination[limit]": "100",
-    sort: "popularity:desc",
   };
-  ["priceCalculatedPerHour", "highestSetupCapacity", "lowestSetupCapacity"].forEach(
-    (f, i) => (venueParams[`fields[${i}]`] = f)
-  );
+  assignFields(venueParams, ["priceCalculatedPerHour", "jobCurrency", "title"]);
+  const { items, total, complete } = await fetchAllSpaces(venueParams);
 
-  const venueData = await apiGet<any>("/spaces", venueParams);
-  const total = venueData.meta?.pagination?.total || 0;
-
-  const catCounts = new Map<
-    string,
-    { name: string; slug: string; count: number }
-  >();
-  for (const space of venueData.data || []) {
-    for (const cat of space.attributes?.categories?.data || []) {
-      const slug = cat.attributes?.slug || "";
-      const name = cat.attributes?.name || "";
-      const existing = catCounts.get(slug);
+  const catCounts = new Map<string, { name: string; slug: string; count: number }>();
+  const prices: number[] = [];
+  const currencies: string[] = [];
+  for (const space of items) {
+    const row = unwrap(space);
+    const hourly = positiveNumber(row.priceCalculatedPerHour);
+    if (hourly) {
+      prices.push(hourly);
+      if (row.jobCurrency) currencies.push(String(row.jobCurrency));
+    }
+    for (const cat of entries(row.categories)) {
+      const catSlug = cat.slug || "";
+      const name = cat.name || catSlug;
+      if (!catSlug) continue;
+      const existing = catCounts.get(catSlug);
       if (existing) existing.count++;
-      else catCounts.set(slug, { name, slug, count: 1 });
+      else catCounts.set(catSlug, { name, slug: catSlug, count: 1 });
     }
   }
 
-  const prices = (venueData.data || [])
-    .map((s: any) => s.attributes?.priceCalculatedPerHour)
-    .filter((p: any) => p && p > 0);
-
+  const currency = mostCommon(currencies, city?.currency || "€");
+  const label = city?.name || cityLabel(slug);
+  const withPrice = prices.length;
   return {
     city,
     venueCount: total,
     categories: [...catCounts.values()].sort((a, b) => b.count - a.count),
     priceRange: {
-      min: prices.length ? Math.min(...prices) : 0,
-      max: prices.length ? Math.max(...prices) : 0,
-      currency: city?.currency || "€",
+      min: prices.length ? roundMoney(Math.min(...prices)) : null,
+      max: prices.length ? roundMoney(Math.max(...prices)) : null,
+      currency,
+      venuesWithPrice: withPrice,
+      venuesInCity: total,
     },
+    priceCoverageNote: `The hourly range is based on ${venueWord(withPrice)} with a public hourly price, out of ${venueWord(total)} in ${label}.`,
+    categoriesComplete: complete,
   };
 }
 
-/**
- * Aggregate pricing for a city (kept simple — averages from /spaces sample).
- * v2.1: switch to /activity-pricings + /catering-prices for richer pricing bands.
- */
 export async function getPricingGuide(opts: {
   city: string;
   eventType?: string;
   capacity?: number;
-}): Promise<{
-  city: string;
-  sampleSize: number;
-  pricePerHour: { min: number; avg: number; max: number };
-  pricePerDay: { min: number; avg: number; max: number };
-  currency: string;
-  byCategory: { category: string; avgPerHour: number; count: number }[];
-}> {
+}): Promise<PricingGuide> {
+  const citySlug = opts.city.toLowerCase();
+  const filtered = !!(opts.capacity || opts.eventType);
   const params: Record<string, string> = {
-    "filters[regions][url][$eq]": opts.city.toLowerCase(),
+    "filters[regions][url][$eq]": citySlug,
     "populate[categories][fields][0]": "name",
-    "populate[regions][fields][0]": "currencyType",
-    "pagination[limit]": "100",
-    sort: "popularity:desc",
+    "populate[categories][fields][1]": "slug",
   };
-  [
-    "priceCalculatedPerHour",
-    "jobPriceDay",
-    "jobCurrency",
-    "highestSetupCapacity",
-    "lowestSetupCapacity",
-  ].forEach((f, i) => (params[`fields[${i}]`] = f));
+  assignFields(params, ["priceCalculatedPerHour", "jobPriceDay", "jobCurrency", "title"]);
+  if (opts.capacity) params["filters[highestSetupCapacity][$gte]"] = String(opts.capacity);
+  if (opts.eventType) params["filters[activities][slug][$containsi]"] = opts.eventType;
 
-  if (opts.capacity) {
-    params["filters[highestSetupCapacity][$gte]"] = String(opts.capacity);
-  }
+  const regionParams: Record<string, string> = {
+    "filters[url][$eq]": citySlug,
+    "pagination[pageSize]": "1",
+  };
+  assignFields(regionParams, ["name", "currencyType"]);
 
-  const data = await apiGet<any>("/spaces", params);
-  const spaces = data.data || [];
+  const [regionData, matched, cityVenueCount] = await Promise.all([
+    apiGet<any>("/regions", regionParams),
+    fetchAllSpaces(params),
+    filtered ? countSpaces(citySlug) : Promise.resolve(0),
+  ]);
 
-  const hourlyPrices = spaces
-    .map((s: any) => s.attributes?.priceCalculatedPerHour)
-    .filter((p: any) => p && p > 0);
+  const region = regionData.data?.[0] ? unwrap(regionData.data[0]) : {};
+  const cityName = region.name || cityLabel(citySlug);
+  const inCity = filtered ? cityVenueCount : matched.total;
+  const hourlyPrices: number[] = [];
+  const dayPrices: number[] = [];
+  const currencies: string[] = [];
+  const catPrices = new Map<string, { name: string; slug: string; prices: number[] }>();
 
-  const dayPrices = spaces
-    .map((s: any) => parseFloat(s.attributes?.jobPriceDay))
-    .filter((p: number) => !isNaN(p) && p > 0);
-
-  const avg = (arr: number[]) =>
-    arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : 0;
-
-  const catPrices = new Map<string, number[]>();
-  for (const s of spaces) {
-    const price = s.attributes?.priceCalculatedPerHour;
-    if (!price || price <= 0) continue;
-    for (const cat of s.attributes?.categories?.data || []) {
-      const name = cat.attributes?.name || "Other";
-      if (!catPrices.has(name)) catPrices.set(name, []);
-      catPrices.get(name)!.push(price);
+  for (const space of matched.items) {
+    const row = unwrap(space);
+    const hourly = positiveNumber(row.priceCalculatedPerHour);
+    const day = positiveNumber(row.jobPriceDay);
+    if (row.jobCurrency && (hourly || day)) currencies.push(String(row.jobCurrency));
+    if (hourly) hourlyPrices.push(hourly);
+    if (day) dayPrices.push(day);
+    if (!hourly) continue;
+    for (const cat of entries(row.categories)) {
+      const slug = cat.slug || cat.name || "other";
+      const name = cat.name || slug;
+      if (!catPrices.has(slug)) catPrices.set(slug, { name, slug, prices: [] });
+      catPrices.get(slug)!.prices.push(hourly);
     }
   }
 
-  const regionAttrs = spaces[0]?.attributes?.regions?.data?.[0]?.attributes;
-
+  const currency = mostCommon(currencies, region.currencyType || "€");
+  const hourly = band(hourlyPrices, matched.total, inCity);
+  const daily = band(dayPrices, matched.total, inCity);
   return {
-    city: opts.city,
-    sampleSize: spaces.length,
-    pricePerHour: {
-      min: hourlyPrices.length ? Math.min(...hourlyPrices) : 0,
-      avg: avg(hourlyPrices),
-      max: hourlyPrices.length ? Math.max(...hourlyPrices) : 0,
-    },
-    pricePerDay: {
-      min: dayPrices.length ? Math.min(...dayPrices) : 0,
-      avg: avg(dayPrices),
-      max: dayPrices.length ? Math.max(...dayPrices) : 0,
-    },
-    currency: regionAttrs?.currencyType || "€",
-    byCategory: [...catPrices.entries()]
-      .map(([category, prices]) => ({
-        category,
-        avgPerHour: avg(prices),
-        count: prices.length,
+    city: cityName,
+    citySlug,
+    cityVenueCount: inCity,
+    matchedVenueCount: matched.total,
+    currency,
+    asOf: new Date().toISOString().slice(0, 10),
+    pricePerHour: hourly,
+    pricePerDay: daily,
+    byCategory: [...catPrices.values()]
+      .map((entry) => ({
+        category: entry.name,
+        slug: entry.slug,
+        avgPerHour: average(entry.prices) || 0,
+        venuesWithPrice: entry.prices.length,
       }))
-      .sort((a, b) => b.count - a.count),
+      .sort((a, b) => b.venuesWithPrice - a.venuesWithPrice),
+    coverageNote: coverageSentence({
+      city: cityName,
+      hourly: hourly.venuesWithPrice,
+      daily: daily.venuesWithPrice,
+      matched: matched.total,
+      inCity,
+      filtered,
+      complete: matched.complete,
+      fetched: matched.items.length,
+    }),
+    complete: matched.complete,
   };
 }
 
-/**
- * Find expert advice articles for a city. Returns lightweight summaries.
- * Uses the custom /fetch-expert-advice/{location} or
- * /fetch-category-expert-advice/{location}/{category} endpoint — these are
- * purpose-built for the LP and return pre-joined data.
- *
- * v2.0 patch: switched away from /expert-advices (auto-generated CRUD)
- * because its Strapi filter syntax doesn't accept filters[region][url][$eq]
- * (returns 400). The custom controllers take path params and just work.
- */
 export async function findExpertAdvice(opts: {
   city: string;
   category?: string;
   limit?: number;
-}): Promise<ExpertArticle[]> {
+}): Promise<{ articles: ExpertArticle[]; total: number }> {
   const cityLower = opts.city.toLowerCase();
   const limit = Math.min(opts.limit || 5, 10);
+  const params: Record<string, string> = {
+    "filters[locations][url][$eq]": cityLower,
+    "pagination[page]": "1",
+    "pagination[pageSize]": String(limit),
+    sort: "publishedAt:desc",
+    "fields[0]": "title",
+    "fields[1]": "slug",
+    "fields[2]": "description",
+    "fields[3]": "publishedAt",
+    "fields[4]": "authorName",
+    "populate[Seo][fields][0]": "metaDescription",
+    "populate[categories][fields][0]": "name",
+    "populate[categories][fields][1]": "slug",
+  };
+  if (opts.category) params["filters[categories][slug][$eq]"] = opts.category;
 
-  // Choose endpoint by whether a category is provided.
-  const path = opts.category
-    ? `/fetch-category-expert-advice/${encodeURIComponent(cityLower)}/${encodeURIComponent(opts.category.toLowerCase())}`
-    : `/fetch-expert-advice/${encodeURIComponent(cityLower)}`;
-
-  let data: any;
-  try {
-    data = await apiGet<any>(path, {});
-  } catch (err) {
-    // Fallback: the custom controller might 404 for unknown city/category combos
-    // or be undeployed. Return empty rather than 500-ing the LLM call.
-    return [];
-  }
-
-  // The custom Strapi controllers return varying shapes. Try several:
-  //   1. { data: [...] }
-  //   2. [...]            (raw array)
-  //   3. { results: [...] }
-  //   4. { articles: [...] }
-  //   5. { expertAdvices: [...] }
-  let items: any[] = [];
-  if (Array.isArray(data)) items = data;
-  else if (Array.isArray(data?.data)) items = data.data;
-  else if (Array.isArray(data?.results)) items = data.results;
-  else if (Array.isArray(data?.articles)) items = data.articles;
-  else if (Array.isArray(data?.expertAdvices)) items = data.expertAdvices;
-  else if (Array.isArray(data?.expert_advices)) items = data.expert_advices;
-
-  return items
-    .slice(0, limit)
+  const data = await apiGet<any>("/expert-advices", params);
+  const items = Array.isArray(data?.data) ? data.data : [];
+  const articles = items
     .map((item: any) => {
-      const a = item.attributes || item;
+      const a = unwrap(item);
+      const summary = plainText(a.Seo?.metaDescription || a.seo?.metaDescription || a.description, 300);
+      const categories = entries(a.categories)
+        .map((cat) => ({ name: cat.name || "", slug: cat.slug || "" }))
+        .filter((cat) => cat.slug);
       return {
-        id: item.id || a.id || 0,
+        id: Number(item.id || a.id) || 0,
         title: a.title || "",
         slug: a.slug || "",
         citySlug: cityLower,
-        shortDescription: (a.shortDescription || a.short_description || a.description || "").slice(0, 300),
-        url: `${EVENTFLARE_URL}/expert-advice/${cityLower}/${a.slug}`,
-        publishedAt: a.publishedAt || a.published_at || null,
+        shortDescription: summary,
+        url: `${siteBase()}/expert-advice/${cityLower}/${a.slug}`,
+        publishedAt: a.publishedAt || null,
+        author: a.authorName ? String(a.authorName) : null,
+        categories,
       };
     })
-    .filter((art) => art.slug) // drop any with no slug
+    .filter((article: ExpertArticle) => article.slug)
     .map(redactArticle);
+
+  return {
+    articles,
+    total: data.meta?.pagination?.total ?? articles.length,
+  };
 }
 
-/**
- * Find a local Eventflare event expert for a given city.
- * Returns name, role, short bio, and the public scheduler link (HubSpot).
- * Strips employeeEmail and employeeAddress.
- */
-export async function findLocalExpert(
-  citySlug: string
-): Promise<LocalExpert | null> {
+export async function findLocalExpert(citySlug: string): Promise<LocalExpert | null> {
   const params: Record<string, string> = {
     "filters[region][url][$eq]": citySlug.toLowerCase(),
-    "pagination[limit]": "1",
+    "pagination[pageSize]": "1",
   };
-  EMPLOYEE_FIELDS.forEach((f, i) => {
-    params[`fields[${i}]`] = f;
-  });
-
-  const data = await apiGet<any>("/employees", params);
-  if (!data.data?.length) return null;
-  const a = data.data[0].attributes || data.data[0];
-  return redactExpert({
-    authorName: a.authorName || a.title || "",
-    role: a.role || "Local Event Expert",
-    shortDescription: (a.shortDescription || a.heroDescription || "").slice(0, 300),
-    schedulerUrl: a.hubspotSchedulerLink || null,
-    city: citySlug,
-  });
+  assignFields(params, EMPLOYEE_FIELDS);
+  try {
+    const data = await apiGet<any>("/employees", params);
+    if (!data.data?.length) return null;
+    const a = unwrap(data.data[0]);
+    return redactExpert({
+      authorName: a.authorName || a.title || "",
+      role: a.role || "Local Event Expert",
+      shortDescription: plainText(a.shortDescription || a.heroDescription, 300),
+      schedulerUrl: a.hubspotSchedulerLink || null,
+      city: citySlug,
+    });
+  } catch {
+    return null;
+  }
 }

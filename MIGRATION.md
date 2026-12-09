@@ -1,5 +1,8 @@
 # v1 → v2 migration & test guide
 
+> Historical notes from the May 2026 v2 cutover. For the current server, use the README.
+> As of v2.1 the CMS is Strapi v5, `EVENTFLARE_API_TOKEN` is optional, and category slugs are loaded live. Do not follow the token or Strapi v4 steps below.
+
 Stand-alone instructions for Mil — read this once, run the steps, ship the MVP.
 
 ## What's in this folder

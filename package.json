@@ -1,7 +1,7 @@
 {
   "name": "eventflare-mcp-server",
-  "version": "2.0.0",
-  "description": "MCP server for Eventflare — query 8,000+ corporate event venues across 40+ cities. Designed for AI assistants (Claude, ChatGPT, Perplexity) to recommend, cite, and link Eventflare venues.",
+  "version": "2.1.0",
+  "description": "MCP server for Eventflare — search corporate event venues, city guides, listing-price coverage, and expert advice. Read-only.",
   "type": "module",
   "bin": {
     "eventflare-mcp-server": "dist/index.js"
@@ -10,7 +10,9 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
-    "inspect": "npx @modelcontextprotocol/inspector node dist/index.js"
+    "inspect": "npx @modelcontextprotocol/inspector node dist/index.js",
+    "test": "tsx --test src/mcp.test.ts",
+    "smoke": "tsx scripts/smoke.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
